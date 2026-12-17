@@ -627,6 +627,29 @@ fn run_hub_app_installer(app: AppHandle, path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Carpeta propia para que el updater de Tauri extraiga el instalador del Hub.
+///
+/// El plugin extrae en `std::env::temp_dir()`. Si TEMP apunta a una carpeta
+/// con etiqueta de integridad baja (por ejemplo un TEMP redirigido dentro de
+/// `%LOCALAPPDATA%\Temp`), el instalador hereda ese nivel y Windows no lo deja
+/// reemplazar los archivos de `%LOCALAPPDATA%\OWS Hub` ("Error opening file
+/// for writing"). Antes de instalar fijamos TEMP/TMP a una carpeta bajo los
+/// datos de la app, creada por el Hub con integridad media.
+#[tauri::command]
+fn prepare_hub_update(app: AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("updater-tmp");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("no se pudo preparar la carpeta de actualización: {e}"))?;
+    std::env::set_var("TEMP", &dir);
+    std::env::set_var("TMP", &dir);
+    Ok(dir.to_string_lossy().to_string())
+}
+
 // ═══════════════════════════════════════════════════════
 // DESINSTALAR
 //
@@ -1453,7 +1476,8 @@ fn main() {
             game_dir_size,
             uninstall_game,
             sweep_pending_removals,
-            delta_update_game
+            delta_update_game,
+            prepare_hub_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running OWS Hub");
