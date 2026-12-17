@@ -952,6 +952,487 @@ async fn uninstall_game(
     }))
 }
 
+// ══════════════════════════════════════════════════════════════
+// ACTUALIZACIÓN DELTA — baja solo los archivos que cambiaron
+// ──────────────────────────────────────────────────────────────
+// El servidor expone el manifiesto del ZIP oficial (path + tamaño +
+// CRC32 por archivo) y sirve cada entrada por separado:
+//   1) se comparan los archivos locales contra el manifiesto,
+//   2) se descargan solo los nuevos o modificados (verificados por
+//      tamaño y CRC32 antes de reemplazarlos),
+//   3) se eliminan los archivos que ya no están en el manifiesto.
+// Ante cualquier fallo, el frontend cae al ZIP completo de siempre.
+// ══════════════════════════════════════════════════════════════
+
+const DELTA_CONNECT_TIMEOUT_SECS: u64 = 30;
+const DELTA_FIRST_BYTE_TIMEOUT_SECS: u64 = 90;
+const DELTA_STALL_TIMEOUT_SECS: u64 = 60;
+
+const DELTA_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if c & 1 != 0 {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+fn delta_crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        let idx = ((crc ^ b as u32) & 0xFF) as usize;
+        crc = DELTA_CRC32_TABLE[idx] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn delta_crc32_file(path: &Path, cancel: &AtomicBool) -> Result<u32, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut crc = 0xFFFF_FFFFu32;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("descarga cancelada por el usuario".to_string());
+        }
+        let n = file.read(&mut buf).map_err(|e| format!("leyendo {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        crc = delta_crc32_update(crc, &buf[..n]);
+    }
+    Ok(!crc)
+}
+
+fn sanitize_delta_rel_path(raw: &str) -> Option<String> {
+    let s = raw.trim().replace('\\', "/");
+    if s.is_empty() || s.starts_with('/') || s.ends_with('/') || s.contains(':') || s.contains('\0') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn delta_target_path(root: &Path, rel: &str) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for seg in rel.split('/') {
+        p.push(seg);
+    }
+    p
+}
+
+fn delta_collect_local(root: &Path) -> Result<HashMap<String, (String, PathBuf)>, String> {
+    let mut out: HashMap<String, (String, PathBuf)> = HashMap::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("no se pudo leer {}: {e}", dir.display()))?;
+        for ent in entries.flatten() {
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = ent.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let parts: Vec<String> = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .collect();
+                    if !parts.is_empty() {
+                        let rel_str = parts.join("/");
+                        out.insert(rel_str.to_lowercase(), (rel_str, p));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn delta_percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn delta_prune_empty_dirs(dir: &Path, is_root: bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    for p in paths {
+        if p.is_dir() {
+            let is_link = std::fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if !is_link {
+                delta_prune_empty_dirs(&p, false);
+            }
+        }
+    }
+    if !is_root {
+        if let Ok(mut rd) = std::fs::read_dir(dir) {
+            if rd.next().is_none() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DeltaManifestFile {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    crc32: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct DeltaManifest {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    files: Vec<DeltaManifestFile>,
+}
+
+#[tauri::command]
+async fn delta_update_game(
+    app: AppHandle,
+    slug: String,
+    dir: String,
+    manifest_url: String,
+    file_base_url: String,
+    version: Option<String>,
+    library_bases: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+    let slug = sanitize_slug(&slug);
+    let target_version = String::from(version.unwrap_or_default()).trim().to_string();
+    let target_dir = safe_game_dir(&app, &dir, library_bases.as_deref())?;
+
+    let cancel_flag = {
+        let reg = cancel_registry();
+        let mut map = reg.lock().map_err(|e| e.to_string())?;
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(slug.clone(), Arc::clone(&flag));
+        flag
+    };
+    let emit = |payload: serde_json::Value| {
+        let _ = app.emit("ows-delta-progress", payload);
+    };
+
+    emit(serde_json::json!({ "slug": slug, "phase": "manifest" }));
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(DELTA_CONNECT_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| format!("cliente delta: {e}"))?;
+
+    let manifest_res = tokio::time::timeout(
+        std::time::Duration::from_secs(DELTA_FIRST_BYTE_TIMEOUT_SECS),
+        client.get(&manifest_url).send(),
+    )
+    .await
+    .map_err(|_| "el servidor tarda demasiado en responder el manifiesto".to_string())?
+    .map_err(|e| format!("manifiesto: {e}"))?;
+    if !manifest_res.status().is_success() {
+        let status = manifest_res.status();
+        let body = manifest_res.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(160).collect();
+        return Err(format!("manifiesto HTTP {status}: {snippet}"));
+    }
+    let manifest_text = manifest_res
+        .text()
+        .await
+        .map_err(|e| format!("manifiesto inválido: {e}"))?;
+    let manifest: DeltaManifest = serde_json::from_str(&manifest_text)
+        .map_err(|e| format!("manifiesto inválido: {e}"))?;
+    if !manifest.success {
+        return Err("manifiesto no disponible".to_string());
+    }
+    if !manifest.slug.trim().is_empty() && !manifest.slug.trim().eq_ignore_ascii_case(&slug) {
+        return Err("el manifiesto pertenece a otro proyecto".to_string());
+    }
+    let manifest_version = manifest.version.trim().to_string();
+    if !target_version.is_empty() && !manifest_version.is_empty() {
+        let a = target_version.trim_start_matches(['v', 'V']).to_lowercase();
+        let b = manifest_version.trim_start_matches(['v', 'V']).to_lowercase();
+        if a != b {
+            return Err(format!(
+                "versión del manifiesto ({manifest_version}) no coincide con la pedida ({target_version})"
+            ));
+        }
+    }
+    if manifest.files.is_empty() {
+        return Err("manifiesto sin archivos".to_string());
+    }
+    let mut manifest_map: HashMap<String, (String, u64, u32)> = HashMap::new();
+    for f in &manifest.files {
+        if let Some(rel) = sanitize_delta_rel_path(&f.path) {
+            let key = rel.to_lowercase();
+            manifest_map.entry(key).or_insert((rel, f.size, f.crc32));
+        }
+    }
+    if manifest_map.is_empty() {
+        return Err("manifiesto sin rutas válidas".to_string());
+    }
+
+    let local_map = delta_collect_local(&target_dir)?;
+    let mut to_download: Vec<(String, u64, u32)> = Vec::new();
+    let mut reused_files = 0usize;
+    let mut bytes_to_download = 0u64;
+    for (key, (rel, size, crc)) in manifest_map.iter() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("descarga cancelada por el usuario".to_string());
+        }
+        let same = if let Some((_, path)) = local_map.get(key) {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.len() == *size => {
+                    delta_crc32_file(path, &cancel_flag)? == *crc
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if same {
+            reused_files += 1;
+        } else {
+            to_download.push((rel.clone(), *size, *crc));
+            bytes_to_download += *size;
+        }
+    }
+    to_download.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let mut obsolete: Vec<PathBuf> = local_map
+        .iter()
+        .filter(|(k, _)| !manifest_map.contains_key(*k))
+        .map(|(_, (_, p))| p.clone())
+        .collect();
+    obsolete.sort();
+
+    let files_total = manifest_map.len();
+    let files_to_download = to_download.len();
+    emit(serde_json::json!({
+        "slug": slug,
+        "phase": "prepare",
+        "files_total": files_total,
+        "files_to_download": files_to_download,
+        "total": bytes_to_download,
+        "downloaded": 0
+    }));
+
+    let mut downloaded_total = 0u64;
+    let mut files_done = 0usize;
+    for (idx, (rel, size, expected_crc)) in to_download.iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("descarga cancelada por el usuario".to_string());
+        }
+        let target = delta_target_path(&target_dir, rel);
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("carpeta {}: {e}", parent.display()))?;
+        }
+        let temp = target.with_file_name(format!(".ows-delta-{}-{}.part", std::process::id(), idx));
+        let sep = if file_base_url.contains('?') { '&' } else { '?' };
+        let mut url = format!("{}{}path={}", file_base_url, sep, delta_percent_encode(rel));
+        let ver_param = if !manifest_version.is_empty() {
+            manifest_version.as_str()
+        } else {
+            target_version.as_str()
+        };
+        if !ver_param.is_empty() {
+            url.push_str("&version=");
+            url.push_str(&delta_percent_encode(ver_param));
+        }
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(DELTA_FIRST_BYTE_TIMEOUT_SECS),
+            client.get(&url).send(),
+        )
+        .await
+        .map_err(|_| format!("el servidor tarda demasiado en enviar {rel}"))?
+        .map_err(|e| format!("archivo {rel}: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(format!("archivo {rel}: HTTP {status}"));
+        }
+        let mut file = tokio::fs::File::create(&temp)
+            .await
+            .map_err(|e| format!("temporal {rel}: {e}"))?;
+        let mut stream = res.bytes_stream();
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let mut file_bytes = 0u64;
+        let mut running_crc = 0xFFFF_FFFFu32;
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                drop(file);
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err("descarga cancelada por el usuario".to_string());
+            }
+            let chunk = match tokio::time::timeout(
+                std::time::Duration::from_secs(DELTA_STALL_TIMEOUT_SECS),
+                stream.next(),
+            )
+            .await
+            {
+                Ok(Some(Ok(c))) => c,
+                Ok(Some(Err(e))) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(format!("archivo {rel}: {e}"));
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(format!("el servidor dejó de enviar {rel}"));
+                }
+            };
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("escribiendo {rel}: {e}"))?;
+            running_crc = delta_crc32_update(running_crc, &chunk);
+            file_bytes += chunk.len() as u64;
+            downloaded_total += chunk.len() as u64;
+            emit(serde_json::json!({
+                "slug": slug,
+                "phase": "downloading",
+                "downloaded": downloaded_total,
+                "total": bytes_to_download,
+                "files_done": files_done,
+                "files_total": files_total,
+                "files_to_download": files_to_download,
+                "current_path": rel
+            }));
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("escribiendo {rel}: {e}"))?;
+        drop(file);
+        if file_bytes != *size {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(format!("archivo {rel}: tamaño inesperado ({file_bytes} != {size})"));
+        }
+        if (!running_crc) != *expected_crc {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(format!("archivo {rel}: la verificación CRC32 falló"));
+        }
+        if target.exists() {
+            if std::fs::remove_file(&target).is_err() {
+                clear_readonly(&target);
+                std::fs::remove_file(&target).map_err(|e| format!("reemplazando {rel}: {e}"))?;
+            }
+        }
+        if let Err(e) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("moviendo {rel}: {e}"));
+        }
+        files_done += 1;
+        emit(serde_json::json!({
+            "slug": slug,
+            "phase": "downloading",
+            "downloaded": downloaded_total,
+            "total": bytes_to_download,
+            "files_done": files_done,
+            "files_total": files_total,
+            "files_to_download": files_to_download,
+            "current_path": ""
+        }));
+    }
+
+    let mut deleted_files = 0usize;
+    let mut skipped_deletes = 0usize;
+    if !obsolete.is_empty() {
+        emit(serde_json::json!({
+            "slug": slug,
+            "phase": "cleanup",
+            "downloaded": downloaded_total,
+            "total": bytes_to_download,
+            "files_done": files_done,
+            "files_total": files_total
+        }));
+    }
+    for path in obsolete {
+        if path.exists() {
+            if std::fs::remove_file(&path).is_ok() {
+                deleted_files += 1;
+            } else {
+                clear_readonly(&path);
+                if std::fs::remove_file(&path).is_ok() {
+                    deleted_files += 1;
+                } else {
+                    skipped_deletes += 1;
+                }
+            }
+        }
+    }
+    if deleted_files > 0 || skipped_deletes > 0 {
+        delta_prune_empty_dirs(&target_dir, true);
+    }
+    emit(serde_json::json!({
+        "slug": slug,
+        "phase": "done",
+        "downloaded": downloaded_total,
+        "total": bytes_to_download,
+        "files_done": files_done,
+        "files_total": files_total,
+        "deleted_files": deleted_files
+    }));
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "slug": slug,
+        "version": if manifest_version.is_empty() { target_version } else { manifest_version },
+        "files_total": files_total,
+        "files_to_download": files_to_download,
+        "downloaded_files": files_done,
+        "downloaded_bytes": downloaded_total,
+        "reused_files": reused_files,
+        "deleted_files": deleted_files,
+        "skipped_delete_files": skipped_deletes
+    }))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
@@ -971,7 +1452,8 @@ fn main() {
     run_hub_app_installer,
             game_dir_size,
             uninstall_game,
-            sweep_pending_removals
+            sweep_pending_removals,
+            delta_update_game
         ])
         .run(tauri::generate_context!())
         .expect("error while running OWS Hub");
@@ -1104,6 +1586,30 @@ mod tests {
         clear_readonly(&parked);
         assert!(std::fs::remove_dir_all(&parked).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delta_crc32_estandar() {
+        assert_eq!(!delta_crc32_update(0xFFFF_FFFF, b"123456789"), 0xCBF4_3926);
+        assert_eq!(!delta_crc32_update(0xFFFF_FFFF, b""), 0);
+    }
+
+    #[test]
+    fn delta_rutas_seguras() {
+        assert_eq!(sanitize_delta_rel_path("Data/level.bin"), Some("Data/level.bin".to_string()));
+        assert_eq!(sanitize_delta_rel_path("Data\\level.bin"), Some("Data/level.bin".to_string()));
+        assert_eq!(sanitize_delta_rel_path("./Data//level.bin"), Some("Data/level.bin".to_string()));
+        assert_eq!(sanitize_delta_rel_path("../evil.txt"), None);
+        assert_eq!(sanitize_delta_rel_path("Data/../../evil.txt"), None);
+        assert_eq!(sanitize_delta_rel_path("/abs.txt"), None);
+        assert_eq!(sanitize_delta_rel_path("C:/x.txt"), None);
+        assert_eq!(sanitize_delta_rel_path("Data/"), None);
+    }
+
+    #[test]
+    fn delta_percent_encode_query() {
+        assert_eq!(delta_percent_encode("Data/level 1.bin"), "Data%2Flevel%201.bin");
+        assert_eq!(delta_percent_encode("a-b_c.d~"), "a-b_c.d~");
     }
 
     #[test]
