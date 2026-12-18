@@ -1135,6 +1135,358 @@ fn delta_prune_empty_dirs(dir: &Path, is_root: bool) {
     }
 }
 
+const DELTA_SYNC_VERSION: u32 = 1;
+const DELTA_SYNC_MIN_FILE_SIZE: u64 = 8 * 1024 * 1024;
+const DELTA_SYNC_MAX_BODY_BYTES: usize = 950_000;
+const DELTA_CDC_MIN: usize = 8 * 1024;
+const DELTA_CDC_MAX: usize = 256 * 1024;
+const DELTA_CDC_MASK: u32 = 0xFFFF;
+const DELTA_CANCELLED_MSG: &str = "descarga cancelada por el usuario";
+const DELTA_CDC_GEAR: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut x: u32 = 0x1234_5678;
+    let mut i = 0usize;
+    while i < 256 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        table[i] = x;
+        i += 1;
+    }
+    table
+};
+
+#[derive(Clone)]
+struct DeltaEntry {
+    rel: String,
+    size: u64,
+    crc32: u32,
+    csize: Option<u64>,
+    method: Option<u16>,
+}
+
+struct DeltaTask {
+    rel: String,
+    size: u64,
+    crc32: u32,
+    csize: Option<u64>,
+    use_raw: bool,
+    sync_from: Option<PathBuf>,
+}
+
+struct DeltaSyncPlan {
+    chunks: Vec<(u64, u32)>,
+    hashes: Vec<String>,
+}
+
+fn delta_chunk_hash_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn delta_sync_url_from_file_base(file_base_url: &str) -> Option<String> {
+    file_base_url
+        .trim_end_matches('/')
+        .strip_suffix("/file")
+        .map(|base| format!("{base}/sync"))
+}
+
+fn delta_collect_local_chunks(path: &Path, cancel: &AtomicBool) -> Result<DeltaSyncPlan, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let mut read_buf = vec![0u8; 256 * 1024];
+    let mut current: Vec<u8> = Vec::with_capacity(DELTA_CDC_MAX);
+    let mut chunks: Vec<(u64, u32)> = Vec::new();
+    let mut hashes: Vec<String> = Vec::new();
+    let mut hash: u32 = 0;
+    let mut chunk_len: usize = 0;
+    let mut chunk_offset: u64 = 0;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DELTA_CANCELLED_MSG.to_string());
+        }
+        let n = file
+            .read(&mut read_buf)
+            .map_err(|e| format!("leyendo {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            hash = (hash << 1).wrapping_add(DELTA_CDC_GEAR[read_buf[i] as usize]);
+            chunk_len += 1;
+            i += 1;
+            if (chunk_len >= DELTA_CDC_MIN && (hash & DELTA_CDC_MASK) == 0)
+                || chunk_len >= DELTA_CDC_MAX
+            {
+                current.extend_from_slice(&read_buf[seg_start..i]);
+                let h = delta_chunk_hash_hex(&current);
+                chunks.push((chunk_offset, current.len() as u32));
+                hashes.push(h);
+                chunk_offset += current.len() as u64;
+                current.clear();
+                chunk_len = 0;
+                hash = 0;
+                seg_start = i;
+            }
+        }
+        if seg_start < n {
+            current.extend_from_slice(&read_buf[seg_start..n]);
+        }
+    }
+    if chunk_len > 0 {
+        let h = delta_chunk_hash_hex(&current);
+        chunks.push((chunk_offset, current.len() as u32));
+        hashes.push(h);
+    }
+    Ok(DeltaSyncPlan { chunks, hashes })
+}
+
+fn delta_sync_body(hashes: &[String]) -> String {
+    let mut body = String::with_capacity(16 + hashes.len() * 35);
+    body.push_str("{\"hashes\":[");
+    for (i, h) in hashes.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push('"');
+        body.push_str(h);
+        body.push('"');
+    }
+    body.push_str("]}");
+    body
+}
+
+fn delta_inflate_chunk(
+    inflater: &mut flate2::Decompress,
+    input: &[u8],
+    out: &mut Vec<u8>,
+    scratch: &mut [u8],
+    finished: &mut bool,
+    max_out: u64,
+) -> Result<(), String> {
+    out.clear();
+    if *finished {
+        if !input.is_empty() {
+            return Err("datos comprimidos extra".to_string());
+        }
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    loop {
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let status = inflater
+            .decompress(&input[pos..], scratch, flate2::FlushDecompress::None)
+            .map_err(|e| format!("descomprimiendo flujo delta: {e}"))?;
+        let consumed = (inflater.total_in() - before_in) as usize;
+        let produced = (inflater.total_out() - before_out) as usize;
+        pos += consumed;
+        if produced > 0 {
+            if out.len() as u64 + produced as u64 > max_out {
+                return Err("flujo descomprimido demasiado grande".to_string());
+            }
+            out.extend_from_slice(&scratch[..produced]);
+        }
+        match status {
+            flate2::Status::StreamEnd => {
+                *finished = true;
+                if pos < input.len() {
+                    return Err("datos extra tras el final del flujo comprimido".to_string());
+                }
+                break;
+            }
+            _ => {
+                if pos >= input.len() && produced < scratch.len() {
+                    break;
+                }
+                if consumed == 0 && produced == 0 {
+                    if pos >= input.len() {
+                        break;
+                    }
+                    return Err("descompresión sin progreso".to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn delta_sync_file(
+    client: &reqwest::Client,
+    url: &str,
+    old_path: &Path,
+    temp_path: &Path,
+    plan: &DeltaSyncPlan,
+    expected_size: u64,
+    expected_crc: u32,
+    cancel: &AtomicBool,
+    on_net: &mut (dyn FnMut(u64) -> Result<(), String> + Send),
+) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use std::io::{Read, Seek, SeekFrom};
+    use tokio::io::AsyncWriteExt;
+    let body = delta_sync_body(&plan.hashes);
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(DELTA_FIRST_BYTE_TIMEOUT_SECS),
+        client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send(),
+    )
+    .await
+    .map_err(|_| "el servidor tarda demasiado en iniciar la sincronización".to_string())?
+    .map_err(|e| format!("sincronizando: {e}"))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        return Err(format!("sincronización HTTP {status}"));
+    }
+    let mut old_file = std::fs::File::open(old_path)
+        .map_err(|e| format!("abriendo archivo anterior: {e}"))?;
+    let mut temp = tokio::fs::File::create(temp_path)
+        .await
+        .map_err(|e| format!("creando temporal: {e}"))?;
+    let mut stream = res.bytes_stream();
+    let mut inflater = flate2::Decompress::new(false);
+    let mut inflate_finished = false;
+    let mut scratch = vec![0u8; 64 * 1024];
+    let mut inflated: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut frames: Vec<u8> = Vec::with_capacity(512 * 1024);
+    let max_inflated_total = expected_size
+        .saturating_add(expected_size / 4096)
+        .saturating_add(1_000_000);
+    let mut inflated_total: u64 = 0;
+    let mut running_crc = 0xFFFF_FFFFu32;
+    let mut file_bytes: u64 = 0;
+    let mut ref_buf: Vec<u8> = Vec::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DELTA_CANCELLED_MSG.to_string());
+        }
+        let chunk = match tokio::time::timeout(
+            std::time::Duration::from_secs(DELTA_STALL_TIMEOUT_SECS),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(Ok(c))) => c,
+            Ok(Some(Err(e))) => return Err(format!("sincronizando archivo: {e}")),
+            Ok(None) => break,
+            Err(_) => return Err("el servidor dejó de enviar la sincronización".to_string()),
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        on_net(chunk.len() as u64)?;
+        let remaining_inflated = max_inflated_total.saturating_sub(inflated_total).max(1);
+        delta_inflate_chunk(
+            &mut inflater,
+            &chunk,
+            &mut inflated,
+            &mut scratch,
+            &mut inflate_finished,
+            remaining_inflated,
+        )?;
+        inflated_total += inflated.len() as u64;
+        frames.extend_from_slice(&inflated);
+        let mut pos = 0usize;
+        while pos < frames.len() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(DELTA_CANCELLED_MSG.to_string());
+            }
+            let kind = frames[pos];
+            if kind == 1 {
+                if frames.len() - pos < 5 {
+                    break;
+                }
+                let idx = u32::from_be_bytes([
+                    frames[pos + 1],
+                    frames[pos + 2],
+                    frames[pos + 3],
+                    frames[pos + 4],
+                ]) as usize;
+                pos += 5;
+                let Some(&(offset, len)) = plan.chunks.get(idx) else {
+                    return Err("referencia de bloque inválida".to_string());
+                };
+                ref_buf.resize(len as usize, 0);
+                old_file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("leyendo archivo anterior: {e}"))?;
+                old_file
+                    .read_exact(&mut ref_buf)
+                    .map_err(|e| format!("leyendo archivo anterior: {e}"))?;
+                if file_bytes.saturating_add(len as u64) > expected_size {
+                    return Err("el archivo reconstruido excede el tamaño esperado".to_string());
+                }
+                temp.write_all(&ref_buf)
+                    .await
+                    .map_err(|e| format!("escribiendo archivo: {e}"))?;
+                running_crc = delta_crc32_update(running_crc, &ref_buf);
+                file_bytes += len as u64;
+            } else if kind == 0 {
+                if frames.len() - pos < 5 {
+                    break;
+                }
+                let len = u32::from_be_bytes([
+                    frames[pos + 1],
+                    frames[pos + 2],
+                    frames[pos + 3],
+                    frames[pos + 4],
+                ]) as usize;
+                if len > DELTA_CDC_MAX {
+                    return Err("bloque literal inválido".to_string());
+                }
+                if frames.len() - pos < 5 + len {
+                    break;
+                }
+                let data_end = pos + 5 + len;
+                if file_bytes.saturating_add(len as u64) > expected_size {
+                    return Err("el archivo reconstruido excede el tamaño esperado".to_string());
+                }
+                temp.write_all(&frames[pos + 5..data_end])
+                    .await
+                    .map_err(|e| format!("escribiendo archivo: {e}"))?;
+                running_crc = delta_crc32_update(running_crc, &frames[pos + 5..data_end]);
+                file_bytes += len as u64;
+                pos = data_end;
+            } else {
+                return Err("frame de sincronización inválido".to_string());
+            }
+        }
+        if pos > 0 {
+            frames.drain(..pos);
+        }
+    }
+    temp.flush()
+        .await
+        .map_err(|e| format!("terminando archivo: {e}"))?;
+    drop(temp);
+    if !inflate_finished {
+        return Err("flujo de sincronización incompleto".to_string());
+    }
+    if !frames.is_empty() {
+        return Err("frame de sincronización incompleto".to_string());
+    }
+    if file_bytes != expected_size {
+        return Err(format!(
+            "tamaño reconstruido inesperado ({file_bytes} != {expected_size})"
+        ));
+    }
+    if (!running_crc) != expected_crc {
+        return Err("la verificación CRC32 falló en la sincronización".to_string());
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct DeltaManifestFile {
     #[serde(default)]
@@ -1143,6 +1495,16 @@ struct DeltaManifestFile {
     size: u64,
     #[serde(default)]
     crc32: u32,
+    #[serde(default)]
+    csize: Option<u64>,
+    #[serde(default)]
+    method: Option<u16>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeltaManifestArchive {
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -1153,6 +1515,10 @@ struct DeltaManifest {
     slug: String,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    sync_version: u32,
+    #[serde(default)]
+    archive: Option<DeltaManifestArchive>,
     #[serde(default)]
     files: Vec<DeltaManifestFile>,
 }
@@ -1226,11 +1592,19 @@ async fn delta_update_game(
     if manifest.files.is_empty() {
         return Err("manifiesto sin archivos".to_string());
     }
-    let mut manifest_map: HashMap<String, (String, u64, u32)> = HashMap::new();
+    let mut manifest_map: HashMap<String, DeltaEntry> = HashMap::new();
     for f in &manifest.files {
         if let Some(rel) = sanitize_delta_rel_path(&f.path) {
             let key = rel.to_lowercase();
-            manifest_map.entry(key).or_insert((rel, f.size, f.crc32));
+            if !manifest_map.contains_key(&key) {
+                manifest_map.insert(key, DeltaEntry {
+                    rel,
+                    size: f.size,
+                    crc32: f.crc32,
+                    csize: f.csize,
+                    method: f.method,
+                });
+            }
         }
     }
     if manifest_map.is_empty() {
@@ -1238,17 +1612,18 @@ async fn delta_update_game(
     }
 
     let local_map = delta_collect_local(&target_dir)?;
-    let mut to_download: Vec<(String, u64, u32)> = Vec::new();
+    let mut to_download: Vec<DeltaTask> = Vec::new();
     let mut reused_files = 0usize;
-    let mut bytes_to_download = 0u64;
-    for (key, (rel, size, crc)) in manifest_map.iter() {
+    let mut network_total = 0u64;
+    for (key, entry) in manifest_map.iter() {
         if cancel_flag.load(Ordering::SeqCst) {
-            return Err("descarga cancelada por el usuario".to_string());
+            return Err(DELTA_CANCELLED_MSG.to_string());
         }
-        let same = if let Some((_, path)) = local_map.get(key) {
+        let local_path = local_map.get(key).map(|(_, p)| p.clone());
+        let same = if let Some(path) = local_path.as_ref() {
             match std::fs::metadata(path) {
-                Ok(meta) if meta.len() == *size => {
-                    delta_crc32_file(path, &cancel_flag)? == *crc
+                Ok(meta) if meta.len() == entry.size => {
+                    delta_crc32_file(path, &cancel_flag)? == entry.crc32
                 }
                 _ => false,
             }
@@ -1257,12 +1632,50 @@ async fn delta_update_game(
         };
         if same {
             reused_files += 1;
+            continue;
+        }
+        let use_raw = entry.method == Some(8)
+            && matches!(entry.csize, Some(c) if c < entry.size);
+        let transfer_est = if use_raw {
+            entry.csize.unwrap_or(entry.size)
         } else {
-            to_download.push((rel.clone(), *size, *crc));
-            bytes_to_download += *size;
+            entry.size
+        };
+        network_total = network_total.saturating_add(transfer_est);
+        let sync_from = if manifest.sync_version >= DELTA_SYNC_VERSION
+            && entry.method == Some(8)
+            && entry.csize.is_some()
+            && entry.size >= DELTA_SYNC_MIN_FILE_SIZE
+        {
+            local_path.filter(|p| p.is_file())
+        } else {
+            None
+        };
+        to_download.push(DeltaTask {
+            rel: entry.rel.clone(),
+            size: entry.size,
+            crc32: entry.crc32,
+            csize: entry.csize,
+            use_raw,
+            sync_from,
+        });
+    }
+    to_download.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    let archive_cost_limit = manifest
+        .archive
+        .as_ref()
+        .map(|a| a.size)
+        .filter(|s| *s > 0);
+    if let Some(archive_size) = archive_cost_limit {
+        if network_total.saturating_mul(10) >= archive_size.saturating_mul(9) {
+            return Err(
+                "la actualización incremental no es más liviana que el instalador completo"
+                    .to_string(),
+            );
         }
     }
-    to_download.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let progress_total = network_total;
+    let sync_url_base = delta_sync_url_from_file_base(&file_base_url);
     let mut obsolete: Vec<PathBuf> = local_map
         .iter()
         .filter(|(k, _)| !manifest_map.contains_key(*k))
@@ -1277,16 +1690,26 @@ async fn delta_update_game(
         "phase": "prepare",
         "files_total": files_total,
         "files_to_download": files_to_download,
-        "total": bytes_to_download,
+        "total": progress_total,
         "downloaded": 0
     }));
 
     let mut downloaded_total = 0u64;
+    let mut progress_downloaded = 0u64;
     let mut files_done = 0usize;
-    for (idx, (rel, size, expected_crc)) in to_download.iter().enumerate() {
+    let mut sync_files_used = 0usize;
+    let ver_param = if !manifest_version.is_empty() {
+        manifest_version.as_str()
+    } else {
+        target_version.as_str()
+    };
+    for (idx, task) in to_download.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
-            return Err("descarga cancelada por el usuario".to_string());
+            return Err(DELTA_CANCELLED_MSG.to_string());
         }
+        let rel = task.rel.as_str();
+        let size = task.size;
+        let expected_crc = task.crc32;
         let target = delta_target_path(&target_dir, rel);
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent)
@@ -1294,91 +1717,272 @@ async fn delta_update_game(
                 .map_err(|e| format!("carpeta {}: {e}", parent.display()))?;
         }
         let temp = target.with_file_name(format!(".ows-delta-{}-{}.part", std::process::id(), idx));
-        let sep = if file_base_url.contains('?') { '&' } else { '?' };
-        let mut url = format!("{}{}path={}", file_base_url, sep, delta_percent_encode(rel));
-        let ver_param = if !manifest_version.is_empty() {
-            manifest_version.as_str()
+        let task_estimate = if task.use_raw {
+            task.csize.unwrap_or(size)
         } else {
-            target_version.as_str()
+            size
         };
-        if !ver_param.is_empty() {
-            url.push_str("&version=");
-            url.push_str(&delta_percent_encode(ver_param));
-        }
-
-        let res = tokio::time::timeout(
-            std::time::Duration::from_secs(DELTA_FIRST_BYTE_TIMEOUT_SECS),
-            client.get(&url).send(),
-        )
-        .await
-        .map_err(|_| format!("el servidor tarda demasiado en enviar {rel}"))?
-        .map_err(|e| format!("archivo {rel}: {e}"))?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(format!("archivo {rel}: HTTP {status}"));
-        }
-        let mut file = tokio::fs::File::create(&temp)
-            .await
-            .map_err(|e| format!("temporal {rel}: {e}"))?;
-        let mut stream = res.bytes_stream();
-        use futures_util::StreamExt;
-        use tokio::io::AsyncWriteExt;
-        let mut file_bytes = 0u64;
-        let mut running_crc = 0xFFFF_FFFFu32;
-        loop {
-            if cancel_flag.load(Ordering::SeqCst) {
-                drop(file);
-                let _ = tokio::fs::remove_file(&temp).await;
-                return Err("descarga cancelada por el usuario".to_string());
+        let mut sync_ok = false;
+        if let (Some(old_path), Some(sync_base)) = (task.sync_from.as_ref(), sync_url_base.as_ref()) {
+            let mut plan_opt: Option<DeltaSyncPlan> = None;
+            match delta_collect_local_chunks(old_path, &cancel_flag) {
+                Ok(plan) => {
+                    if !plan.chunks.is_empty() {
+                        let body = delta_sync_body(&plan.hashes);
+                        if body.len() <= DELTA_SYNC_MAX_BODY_BYTES {
+                            plan_opt = Some(plan);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e.to_lowercase().contains("cancelad") {
+                        return Err(e);
+                    }
+                }
             }
-            let chunk = match tokio::time::timeout(
-                std::time::Duration::from_secs(DELTA_STALL_TIMEOUT_SECS),
-                stream.next(),
+            if let Some(plan) = plan_opt {
+                let sep = if sync_base.contains('?') { '&' } else { '?' };
+                let mut sync_url = format!("{}{}path={}", sync_base, sep, delta_percent_encode(rel));
+                if !ver_param.is_empty() {
+                    sync_url.push_str("&version=");
+                    sync_url.push_str(&delta_percent_encode(ver_param));
+                }
+                let mut sync_net = 0u64;
+                let mut cost_exceeded = false;
+                let sync_result = {
+                    let mut last_emit =
+                        std::time::Instant::now() - std::time::Duration::from_secs(1);
+                    let mut on_net = |n: u64| -> Result<(), String> {
+                        downloaded_total += n;
+                        progress_downloaded += n;
+                        sync_net += n;
+                        if let Some(limit) = archive_cost_limit {
+                            if downloaded_total.saturating_mul(10) >= limit.saturating_mul(9) {
+                                cost_exceeded = true;
+                                return Err(
+                                    "la actualización incremental no es más liviana que el instalador completo"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                            last_emit = std::time::Instant::now();
+                            emit(serde_json::json!({
+                                "slug": slug,
+                                "phase": "downloading",
+                                "downloaded": if progress_total > 0 {
+                                    progress_downloaded.min(progress_total)
+                                } else {
+                                    progress_downloaded
+                                },
+                                "total": progress_total,
+                                "files_done": files_done,
+                                "files_total": files_total,
+                                "files_to_download": files_to_download,
+                                "current_path": rel
+                            }));
+                        }
+                        Ok(())
+                    };
+                    delta_sync_file(
+                        &client,
+                        &sync_url,
+                        old_path,
+                        &temp,
+                        &plan,
+                        size,
+                        expected_crc,
+                        &cancel_flag,
+                        &mut on_net,
+                    )
+                    .await
+                };
+                match sync_result {
+                    Ok(()) => {
+                        sync_ok = true;
+                        progress_downloaded = progress_downloaded
+                            .saturating_add(task_estimate.saturating_sub(sync_net));
+                    }
+                    Err(e) => {
+                        progress_downloaded = progress_downloaded.saturating_sub(sync_net);
+                        let _ = tokio::fs::remove_file(&temp).await;
+                        if cost_exceeded || e.to_lowercase().contains("cancelad") {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        if sync_ok {
+            sync_files_used += 1;
+        } else {
+            let sep = if file_base_url.contains('?') { '&' } else { '?' };
+            let mut url = format!("{}{}path={}", file_base_url, sep, delta_percent_encode(rel));
+            if !ver_param.is_empty() {
+                url.push_str("&version=");
+                url.push_str(&delta_percent_encode(ver_param));
+            }
+            let use_raw = task.use_raw;
+            if use_raw {
+                url.push_str("&raw=1");
+            }
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(DELTA_FIRST_BYTE_TIMEOUT_SECS),
+                client.get(&url).send(),
             )
             .await
-            {
-                Ok(Some(Ok(c))) => c,
-                Ok(Some(Err(e))) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&temp).await;
-                    return Err(format!("archivo {rel}: {e}"));
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&temp).await;
-                    return Err(format!("el servidor dejó de enviar {rel}"));
-                }
-            };
-            file.write_all(&chunk)
+            .map_err(|_| format!("el servidor tarda demasiado en enviar {rel}"))?
+            .map_err(|e| format!("archivo {rel}: {e}"))?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(format!("archivo {rel}: HTTP {status}"));
+            }
+            let mut file = tokio::fs::File::create(&temp)
                 .await
-                .map_err(|e| format!("escribiendo {rel}: {e}"))?;
-            running_crc = delta_crc32_update(running_crc, &chunk);
-            file_bytes += chunk.len() as u64;
-            downloaded_total += chunk.len() as u64;
-            emit(serde_json::json!({
-                "slug": slug,
-                "phase": "downloading",
-                "downloaded": downloaded_total,
-                "total": bytes_to_download,
-                "files_done": files_done,
-                "files_total": files_total,
-                "files_to_download": files_to_download,
-                "current_path": rel
-            }));
-        }
-        file.flush()
-            .await
-            .map_err(|e| format!("escribiendo {rel}: {e}"))?;
-        drop(file);
-        if file_bytes != *size {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(format!("archivo {rel}: tamaño inesperado ({file_bytes} != {size})"));
-        }
-        if (!running_crc) != *expected_crc {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(format!("archivo {rel}: la verificación CRC32 falló"));
+                .map_err(|e| format!("temporal {rel}: {e}"))?;
+            let mut stream = res.bytes_stream();
+            use futures_util::StreamExt;
+            use tokio::io::AsyncWriteExt;
+            let expected_net = if use_raw {
+                task.csize.unwrap_or(size)
+            } else {
+                size
+            };
+            let mut inflater = if use_raw {
+                Some(flate2::Decompress::new(false))
+            } else {
+                None
+            };
+            let mut inflate_finished = false;
+            let mut scratch = vec![0u8; 64 * 1024];
+            let mut inflated: Vec<u8> = Vec::with_capacity(64 * 1024);
+            let mut file_bytes = 0u64;
+            let mut file_net_bytes = 0u64;
+            let mut running_crc = 0xFFFF_FFFFu32;
+            let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(DELTA_CANCELLED_MSG.to_string());
+                }
+                let chunk = match tokio::time::timeout(
+                    std::time::Duration::from_secs(DELTA_STALL_TIMEOUT_SECS),
+                    stream.next(),
+                )
+                .await
+                {
+                    Ok(Some(Ok(c))) => c,
+                    Ok(Some(Err(e))) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&temp).await;
+                        return Err(format!("archivo {rel}: {e}"));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&temp).await;
+                        return Err(format!("el servidor dejó de enviar {rel}"));
+                    }
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+                file_net_bytes += chunk.len() as u64;
+                downloaded_total += chunk.len() as u64;
+                progress_downloaded += chunk.len() as u64;
+                if let Some(limit) = archive_cost_limit {
+                    if downloaded_total.saturating_mul(10) >= limit.saturating_mul(9) {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&temp).await;
+                        return Err(
+                            "la actualización incremental no es más liviana que el instalador completo"
+                                .to_string(),
+                        );
+                    }
+                }
+                if let Some(decoder) = inflater.as_mut() {
+                    let remaining = size.saturating_sub(file_bytes).max(1);
+                    if let Err(e) = delta_inflate_chunk(
+                        decoder,
+                        &chunk,
+                        &mut inflated,
+                        &mut scratch,
+                        &mut inflate_finished,
+                        remaining,
+                    ) {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&temp).await;
+                        return Err(format!("archivo {rel}: {e}"));
+                    }
+                    if !inflated.is_empty() {
+                        if let Err(e) = file.write_all(&inflated).await {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&temp).await;
+                            return Err(format!("escribiendo {rel}: {e}"));
+                        }
+                        running_crc = delta_crc32_update(running_crc, &inflated);
+                        file_bytes += inflated.len() as u64;
+                        if file_bytes > size {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&temp).await;
+                            return Err(format!("archivo {rel}: tamaño inesperado"));
+                        }
+                    }
+                } else {
+                    if let Err(e) = file.write_all(&chunk).await {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&temp).await;
+                        return Err(format!("escribiendo {rel}: {e}"));
+                    }
+                    running_crc = delta_crc32_update(running_crc, &chunk);
+                    file_bytes += chunk.len() as u64;
+                }
+                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                    last_emit = std::time::Instant::now();
+                    emit(serde_json::json!({
+                        "slug": slug,
+                        "phase": "downloading",
+                        "downloaded": if progress_total > 0 {
+                            progress_downloaded.min(progress_total)
+                        } else {
+                            progress_downloaded
+                        },
+                        "total": progress_total,
+                        "files_done": files_done,
+                        "files_total": files_total,
+                        "files_to_download": files_to_download,
+                        "current_path": rel
+                    }));
+                }
+            }
+            if let Err(e) = file.flush().await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(format!("escribiendo {rel}: {e}"));
+            }
+            drop(file);
+            if use_raw {
+                if !inflate_finished {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(format!("archivo {rel}: el flujo comprimido quedó incompleto"));
+                }
+                if file_net_bytes != expected_net {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(format!(
+                        "archivo {rel}: tamaño comprimido inesperado ({file_net_bytes} != {expected_net})"
+                    ));
+                }
+            }
+            if file_bytes != size {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(format!("archivo {rel}: tamaño inesperado ({file_bytes} != {size})"));
+            }
+            if (!running_crc) != expected_crc {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(format!("archivo {rel}: la verificación CRC32 falló"));
+            }
         }
         if target.exists() {
             if std::fs::remove_file(&target).is_err() {
@@ -1394,8 +1998,12 @@ async fn delta_update_game(
         emit(serde_json::json!({
             "slug": slug,
             "phase": "downloading",
-            "downloaded": downloaded_total,
-            "total": bytes_to_download,
+            "downloaded": if progress_total > 0 {
+                progress_downloaded.min(progress_total)
+            } else {
+                progress_downloaded
+            },
+            "total": progress_total,
             "files_done": files_done,
             "files_total": files_total,
             "files_to_download": files_to_download,
@@ -1409,8 +2017,12 @@ async fn delta_update_game(
         emit(serde_json::json!({
             "slug": slug,
             "phase": "cleanup",
-            "downloaded": downloaded_total,
-            "total": bytes_to_download,
+            "downloaded": if progress_total > 0 {
+                progress_downloaded.min(progress_total)
+            } else {
+                progress_downloaded
+            },
+            "total": progress_total,
             "files_done": files_done,
             "files_total": files_total
         }));
@@ -1435,8 +2047,8 @@ async fn delta_update_game(
     emit(serde_json::json!({
         "slug": slug,
         "phase": "done",
-        "downloaded": downloaded_total,
-        "total": bytes_to_download,
+        "downloaded": progress_total,
+        "total": progress_total,
         "files_done": files_done,
         "files_total": files_total,
         "deleted_files": deleted_files
@@ -1450,6 +2062,7 @@ async fn delta_update_game(
         "files_to_download": files_to_download,
         "downloaded_files": files_done,
         "downloaded_bytes": downloaded_total,
+        "sync_files": sync_files_used,
         "reused_files": reused_files,
         "deleted_files": deleted_files,
         "skipped_delete_files": skipped_deletes
@@ -1648,5 +2261,300 @@ mod tests {
 
         let otro = std::io::Error::from_raw_os_error(3);
         assert!(friendly_uninstall_error(&otro, false).contains("codigo 3"));
+    }
+
+    fn delta_test_stream(len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut state: u32 = 0x1234_5678;
+        for b in out.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *b = (state & 0xff) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn delta_chunk_hash_prefijo_sha256() {
+        assert_eq!(
+            delta_chunk_hash_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223"
+        );
+        assert_eq!(delta_chunk_hash_hex(b""), "e3b0c44298fc1c149afbf4c8996fb924");
+    }
+
+    #[test]
+    fn delta_sync_url_desde_file_base() {
+        assert_eq!(
+            delta_sync_url_from_file_base("https://x.test/ows-updates/projects/juego/file"),
+            Some("https://x.test/ows-updates/projects/juego/sync".to_string())
+        );
+        assert_eq!(
+            delta_sync_url_from_file_base("https://x.test/ows-updates/projects/juego/file/"),
+            Some("https://x.test/ows-updates/projects/juego/sync".to_string())
+        );
+        assert_eq!(delta_sync_url_from_file_base("https://x.test/filex"), None);
+    }
+
+    #[test]
+    fn delta_cdc_coincide_con_el_servidor() {
+        let data = delta_test_stream(3 * 1024 * 1024);
+        let dir = std::env::temp_dir().join("ows-hub-test-delta-cdc");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sintetico.bin");
+        std::fs::write(&path, &data).unwrap();
+        let plan = delta_collect_local_chunks(&path, &AtomicBool::new(false)).unwrap();
+        let expected: &[(u64, u32, &str)] = &[
+            (0, 29601, "8fb6cbeab1bccf4c7fb726ab5288c700"),
+            (29601, 9309, "0f118461fa036ffcd2f29b101bf461c2"),
+            (38910, 35312, "fabe9b08a0b1063e95aeaaec3a70b0eb"),
+            (74222, 35141, "288866db5b699980a368eb478732f6fa"),
+            (109363, 50512, "c324b8ef75e3bb777a6c333a0e641da2"),
+            (159875, 109209, "1d363f08922e1ebfa74e7f21ce9f59ac"),
+            (269084, 207291, "1c563d385fcd3531425385d738fa9b87"),
+            (476375, 11130, "411ae289c24019399458ce1ad1c4cc12"),
+            (487505, 11640, "26e42235c30c5146205332a0451f8fc4"),
+            (499145, 84308, "aaf487afff8c1df9270e5858880e6da4"),
+            (583453, 49123, "2b52ffecd8eeb28fee2c3e3b48f08e43"),
+            (632576, 49354, "510c7463dc321e676445d31a9d1eeb55"),
+            (681930, 20861, "925d278e1494b3e0ef2220f9d6857566"),
+            (702791, 164856, "abb504281dbd2c0a4a7534077671c228"),
+            (867647, 13496, "ce9b27d70e6634fdf30d63bc153cdac1"),
+            (881143, 14218, "bf0e84a532789e0904d2b902052aa322"),
+            (895361, 64761, "288b2f6f5f5d65a2f27e09d7da599b1a"),
+            (960122, 115631, "91785543897f39b99a2bef6bd3b19a86"),
+            (1075753, 10919, "da911be144f4a66eec63691784796204"),
+            (1086672, 156216, "c1024fe337d91ea3c9d63ff6f961d056"),
+            (1242888, 89046, "5f9bc210f840b0d46122881520a9202a"),
+            (1331934, 44099, "647a461330538d0f369d28d253a8502b"),
+            (1376033, 16805, "c26d27d79db764fb17ba4de0c76cddf2"),
+            (1392838, 26945, "be1bfc9f7e83f14c540b9958748e3f69"),
+            (1419783, 74629, "2dbb29916da9512e44f9875ae6859da6"),
+            (1494412, 8883, "637aaa872a1609de8d6c52c2bfea1dcf"),
+            (1503295, 42742, "c4c04ba68d6ce133a5f83330602bc27f"),
+            (1546037, 93996, "0255aa29eee4850dad09b9b017113c90"),
+            (1640033, 65101, "0366ed4a0972b6ad5745058a894d1e54"),
+            (1705134, 94498, "3144d3b88f2641b0c5bed9b79e3fa1da"),
+            (1799632, 54243, "7e33e7fb6452830cb17c3484872c6fc9"),
+            (1853875, 56759, "ce83c2a869ddcb31431c5403811761a8"),
+            (1910634, 106656, "f1bf5fa9fa464fbe8b4ff370d44c9fb9"),
+            (2017290, 123853, "b772edff159dd317cbc2cc96ce41c4bb"),
+            (2141143, 148867, "7ef5781df70a7f51e03ad4e097b3a7b1"),
+            (2290010, 157406, "551edc92d3011f9635af662477b034c2"),
+            (2447416, 33397, "28d69552c85d2ce57c051f4a0429c648"),
+            (2480813, 20806, "f7926c3ef9f765fde423eaa5858d6af0"),
+            (2501619, 158142, "b64b2080417c8075e06fa9684a8ecc8a"),
+            (2659761, 100819, "6563ed6e438e3e3e6c285503de4e87b2"),
+            (2760580, 22974, "9364ecec1b5916607ab83a6fe972e9c3"),
+            (2783554, 9481, "3a77436cc0bdb8a67c3ca7b585e4d6dc"),
+            (2793035, 29511, "d688adcfa37547d3ae0ce0322562f210"),
+            (2822546, 133150, "53d9a2daf4f6a52eedb643eb8aed9abf"),
+            (2955696, 102471, "b58cee423eb5051471bc9914a0711162"),
+            (3058167, 87561, "4bdfbb3385f6416ee978aa01d651c4f0"),
+        ];
+        assert_eq!(plan.chunks.len(), expected.len());
+        assert_eq!(plan.hashes.len(), expected.len());
+        for (i, (off, len, hash)) in expected.iter().enumerate() {
+            assert_eq!(plan.chunks[i], (*off, *len), "bloque {i} offset/largo");
+            assert_eq!(plan.hashes[i], *hash, "bloque {i} hash");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_inflate_flujo_por_partes() {
+        use std::io::Write;
+        let payload: Vec<u8> = (0..200_000usize)
+            .map(|i| ((i * 31 + i / 7) % 251) as u8)
+            .collect();
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut inflater = flate2::Decompress::new(false);
+        let mut out: Vec<u8> = Vec::new();
+        let mut all: Vec<u8> = Vec::new();
+        let mut scratch = vec![0u8; 4096];
+        let mut finished = false;
+        for piece in compressed.chunks(777) {
+            delta_inflate_chunk(&mut inflater, piece, &mut out, &mut scratch, &mut finished, 1_000_000)
+                .unwrap();
+            all.extend_from_slice(&out);
+        }
+        assert!(finished, "el flujo debio terminar");
+        assert_eq!(all, payload);
+
+        let mut extra = compressed.clone();
+        extra.push(0);
+        let mut inflater = flate2::Decompress::new(false);
+        let mut finished = false;
+        assert!(delta_inflate_chunk(
+            &mut inflater,
+            &extra,
+            &mut out,
+            &mut scratch,
+            &mut finished,
+            1_000_000
+        )
+        .is_err());
+
+        let mut inflater = flate2::Decompress::new(false);
+        let mut finished = false;
+        assert!(delta_inflate_chunk(
+            &mut inflater,
+            &compressed,
+            &mut out,
+            &mut scratch,
+            &mut finished,
+            10
+        )
+        .is_err());
+    }
+
+    fn delta_test_serve(body: Vec<u8>, status: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_len = body.len();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end;
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = p + 4;
+                            break;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => break,
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        format!("http://{addr}/sync")
+    }
+
+    #[test]
+    fn delta_sync_reconstruye_y_verifica() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join("ows-hub-test-delta-sync");
+        let _ = std::fs::create_dir_all(&dir);
+        let old_data = delta_test_stream(700_000);
+        let old_path = dir.join("old.bin");
+        std::fs::write(&old_path, &old_data).unwrap();
+        let cancel = AtomicBool::new(false);
+        let plan = delta_collect_local_chunks(&old_path, &cancel).unwrap();
+        assert!(plan.chunks.len() >= 3);
+        let slice = |c: &(u64, u32)| -> &[u8] {
+            let (off, len) = *c;
+            &old_data[off as usize..(off as usize + len as usize)]
+        };
+        let first = plan.chunks[0];
+        let mid_idx = plan.chunks.len() / 2;
+        let mid = plan.chunks[mid_idx];
+        let last_idx = plan.chunks.len() - 1;
+        let last = plan.chunks[last_idx];
+        let lit1 = b"literal nuevo uno 1234567890 ".repeat(10);
+        let lit2 = b"otro bloque literal distinto! ".repeat(37);
+        let mut expected_data: Vec<u8> = Vec::new();
+        expected_data.extend_from_slice(slice(&first));
+        expected_data.extend_from_slice(&lit1);
+        expected_data.extend_from_slice(slice(&mid));
+        expected_data.extend_from_slice(&lit2);
+        expected_data.extend_from_slice(slice(&last));
+        let mut frames: Vec<u8> = Vec::new();
+        frames.push(1);
+        frames.extend_from_slice(&0u32.to_be_bytes());
+        frames.push(0);
+        frames.extend_from_slice(&(lit1.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&lit1);
+        frames.push(1);
+        frames.extend_from_slice(&(mid_idx as u32).to_be_bytes());
+        frames.push(0);
+        frames.extend_from_slice(&(lit2.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&lit2);
+        frames.push(1);
+        frames.extend_from_slice(&(last_idx as u32).to_be_bytes());
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&frames).unwrap();
+        let body = enc.finish().unwrap();
+        let body_len = body.len();
+        let expected_size = expected_data.len() as u64;
+        let expected_crc = !delta_crc32_update(0xFFFF_FFFF, &expected_data);
+        let client = reqwest::Client::new();
+
+        let url = delta_test_serve(body.clone(), "200 OK");
+        let temp_path = dir.join("reconstruido.part");
+        let _ = std::fs::remove_file(&temp_path);
+        let mut total_net = 0u64;
+        let result = tauri::async_runtime::block_on(async {
+            let mut on_net = |n: u64| -> Result<(), String> {
+                total_net += n;
+                Ok(())
+            };
+            delta_sync_file(
+                &client,
+                &url,
+                &old_path,
+                &temp_path,
+                &plan,
+                expected_size,
+                expected_crc,
+                &cancel,
+                &mut on_net,
+            )
+            .await
+        });
+        assert!(result.is_ok(), "delta_sync_file: {result:?}");
+        assert_eq!(total_net, body_len as u64);
+        assert_eq!(std::fs::read(&temp_path).unwrap(), expected_data);
+        let _ = std::fs::remove_file(&temp_path);
+
+        let bad_url = delta_test_serve(body, "200 OK");
+        let bad_temp = dir.join("reconstruido-malo.part");
+        let _ = std::fs::remove_file(&bad_temp);
+        let result_bad = tauri::async_runtime::block_on(async {
+            let mut on_net = |_n: u64| -> Result<(), String> { Ok(()) };
+            delta_sync_file(
+                &client,
+                &bad_url,
+                &old_path,
+                &bad_temp,
+                &plan,
+                expected_size,
+                expected_crc ^ 1,
+                &cancel,
+                &mut on_net,
+            )
+            .await
+        });
+        let err = result_bad.expect_err("CRC incorrecto debe fallar");
+        assert!(err.to_lowercase().contains("crc"), "error inesperado: {err}");
+        let _ = std::fs::remove_file(&bad_temp);
+        let _ = std::fs::remove_file(&old_path);
     }
 }
